@@ -1,18 +1,23 @@
 # Design
 
 ## Request lifecycle
-1. **Accept:** a dedicated `acceptor` thread blocks in `ServerSocket.accept()` and hands each socket to the executor.
-2. **Read:** `HttpRequest.parse` reads byte by byte until the `\r\n\r\n` that ends the headers (a 4-state machine), capped at 8 KB. Then it reads exactly `Content-Length` bytes, capped at 1 MB.
-3. **Route:** `Router.dispatch` strips the query string, finds a matching pattern, maps `HEAD` to `GET`, and returns 404 or 405 + `Allow`.
-4. **Write:** `HttpResponse.write` optionally gzips, sets `Content-Length` and `Connection`, and writes status line, headers and body.
-5. **Loop or close:** keep the connection while the client wants keep-alive, up to 1,000 requests, and until the socket has been idle for `idleTimeoutMs`.
+1. **Accept:** threaded mode runs an `acceptor` thread on a listening socket (0.5 s timeout so it notices shutdown) and submits each connection to the pool. Async mode uses `asyncio.start_server`, which calls `_handle` as a coroutine per connection.
+2. **Read headers:** read until the blank line (`\r\n\r\n`), capped at 8 KB → 413. Threaded mode reads line by line from `socket.makefile`; async mode uses `StreamReader.readuntil` with a buffer limit.
+3. **Parse:** `protocol.parse_head` is a pure function (easy to unit-test). It validates the request line and version and stores header names lower-cased. `body_length` validates `Content-Length` (≤ 1 MB) and rejects chunked bodies.
+4. **Route:** `Router.dispatch` strips the query string, maps `HEAD` to `GET`, and returns 404 or 405 + `Allow`.
+5. **Respond:** `Response.to_bytes` optionally gzips and sets `Content-Length` and `Connection`.
+6. **Loop or close:** stay while the client wants keep-alive, up to 1,000 requests, and until the connection is idle past the timeout.
 
-## Concurrency
-- *Fixed pool:* bounded threads, predictable memory, but one blocked thread per open connection (head-of-line waiting once the pool is full).
-- *Virtual threads:* cheap blocking threads scheduled by the JVM on a few carrier threads, so a thread per connection is affordable even with thousands of idle keep-alive clients.
-- Shared state is only the metrics: `LongAdder` (low contention under many writers) and `AtomicInteger`.
+## Concurrency models
+| | Threaded | asyncio |
+|---|---|---|
+| Unit of work | OS thread from a fixed pool | coroutine on one event-loop thread |
+| Waiting on I/O | thread blocks | coroutine yields at `await` |
+| Many idle keep-alive clients | each holds a thread, so the pool size caps concurrent connections | cheap: coroutines cost a few KB |
+| Blocking handler code | fine, it blocks only one thread | stalls *every* connection; use `run_in_executor` |
+| Python GIL | threads take turns, so more threads ≠ more CPU | single thread, no contention |
 
 ## Security choices
 - Size limits on headers and body stop memory-exhaustion requests.
-- Path traversal: resolve the name under the root, `normalize()`, and require `startsWith(root)`. `../`, nested escapes, absolute paths and NUL bytes are rejected.
-- Errors never echo stack traces to clients; handler exceptions become a generic 500.
+- Path traversal: `(root / name).resolve()` must stay inside `root` (`Path.is_relative_to`). `../`, absolute paths, empty names and NUL bytes are rejected. `resolve()` also follows symlinks before the check.
+- Handler exceptions become a generic 500; stack traces go to the log, never to the client.
