@@ -1,0 +1,29 @@
+name: build-and-test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Compile (warnings as errors)
+        run: javac -Xlint:all -Werror -d out $(find src -name '*.java')
+      - name: Tests
+        run: java -cp out dev.stephenraj.http.TestRunner
+      - name: Smoke load test
+        run: |
+          java -cp out dev.stephenraj.http.App --port 8080 --virtual &
+          sleep 2
+          java -cp out dev.stephenraj.http.LoadTest localhost 8080 20 200 /health
+          curl -fsS localhost:8080/metrics
